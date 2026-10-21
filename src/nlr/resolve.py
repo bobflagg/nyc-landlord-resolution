@@ -6,8 +6,10 @@ lives in :mod:`nlr.splink_source`; this just runs it and returns the mapping, so
 (a portfolio-clustering pipeline, an analysis) never touch Splink internals.
 """
 import hashlib
+import inspect
 import re
 from collections import Counter
+from dataclasses import dataclass, field
 
 import pandas as pd
 
@@ -47,40 +49,106 @@ def _stratified_train(full: pd.DataFrame) -> pd.DataFrame:
     return full[pd.Series(keep, index=full.index)].reset_index(drop=True)
 
 
+@dataclass
+class Resolution:
+    """The full result of one resolution run (see :func:`resolve_entities`).
+
+    ``identities`` is the extraction frame, one row per person owner-contact identity (with a
+    ``sources`` column when the run captured decisions). ``base_clusters`` are the clusters before
+    the feedback pass and ``clusters`` the final ones; ``cluster_id`` in both is the ``unique_id``
+    of a member (a union-find root), so it identifies a cluster within one run only. ``excluded``
+    holds the identities removed by ``exclude_names``. ``trace`` is ``None`` unless the run
+    captured decisions; see :func:`resolve_entities`."""
+    identities: pd.DataFrame
+    base_clusters: pd.DataFrame
+    clusters: pd.DataFrame
+    excluded: pd.DataFrame
+    params: dict = field(default_factory=dict)
+    trace: dict | None = None
+
+
+def _exclusion_key(df: pd.DataFrame) -> pd.Series:
+    """Upper-cased ``"FIRST LAST"`` per identity, the form ``exclude_names`` is matched against."""
+    return ((df["first_name"].fillna("").str.strip().str.upper() + " " +
+             df["last_name"].fillna("").str.strip().str.upper()).str.strip())
+
+
+def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = True,
+                     seed: int = 42, exclude_names=None, capture: bool = False) -> Resolution:
+    """Resolve HPD person owner-contacts into precision-first entities, keeping the whole result.
+
+    This is the one resolution pipeline: :func:`owner_index` is a thin wrapper over it. Steps:
+    extract identities (one per kind, name and business address), optionally drop
+    ``exclude_names``, train on the stratified slice, predict over the full population, cluster
+    with both vetoes, then (if ``feedback``) merge entities that share a corporation.
+
+    ``exclude_names`` is a collection of upper-case ``"FIRST LAST"`` keys (for example a curated
+    list of mortgage-servicer officers). Matching identities are removed before training and
+    before the feedback pass, so the exclusion is not undone by either.
+
+    ``capture=True`` records the decisions behind the clusters without changing them. Then
+    ``Resolution.identities`` gains ``sources`` (the HPD contacts behind each identity, as
+    ``"bbl:registrationid:registrationcontactid"``) and ``Resolution.trace`` holds:
+
+      * ``address_masked`` — identities whose address evidence was blanked (aggregator addresses);
+      * ``pairs`` — every pair scored at or above ``threshold``, accepted or rejected by a veto;
+      * ``feedback`` — every same-name pair of base clusters sharing a corporation, accepted or
+        rejected by a guard;
+      * ``feedback_sources`` — the contacts carrying those corporations (empty without feedback).
+
+    See :func:`nlr.splink_source.cluster_gated` and :func:`nlr.splink_source.feedback_merge` for
+    the exact columns. ``Resolution.params`` records the settings used."""
+    full = ss.extract(conn, "TRUE", with_sources=capture)
+    full = full[full.contact_kind == "person"].drop_duplicates("unique_id").reset_index(drop=True)
+
+    excluded = full.iloc[0:0]
+    if exclude_names:
+        hit = _exclusion_key(full).isin(set(exclude_names))
+        excluded = full[hit].reset_index(drop=True)
+        full = full[~hit].reset_index(drop=True)
+
+    train = _stratified_train(full)
+    degrees = ss.address_degrees(conn)   # aggregator-address masking (real full-pop degrees)
+    name_freq = ss.name_freq(conn)       # (surname, first-initial) rarity → common-name veto
+    trace = {} if capture else None
+
+    linker, preds = ss.fit_predict_full(train, full, addr_degrees=degrees, seed=seed, trace=trace)
+    base = ss.cluster_gated(preds, full, threshold, name_freq=name_freq, trace=trace)
+
+    clusters = base
+    if feedback:
+        # bridge same-owner offices that share a private corporate co-owner — the cross-office
+        # consolidation name/address can't reach (Croman via Centennial Properties, Rashad via
+        # The Andrews Organization). Guarded by corp-degree cap + name-rarity + first-name veto;
+        # validated precision-safe against the owner-level gold (P 1.0, 0 cross-surname).
+        corp_df = ss.corp_owners_for(conn, with_sources=capture)   # (bbl, corp) over all buildings
+        corp_deg = ss.corp_degrees(conn)                           # corp -> distinct-landlord degree
+        clusters = ss.feedback_merge(full, base, corp_df, corp_deg, name_freq=name_freq, trace=trace)
+
+    feedback_params = inspect.signature(ss.feedback_merge).parameters
+    params = {"threshold": threshold, "feedback": feedback, "seed": seed,
+              "aggregator_degree": ss.AGGREGATOR_DEGREE, "first_name_sim": ss.FIRST_NAME_SIM,
+              "corp_cap": feedback_params["corp_cap"].default,
+              "name_cap": feedback_params["name_cap"].default,
+              "excluded": len(excluded)}
+    return Resolution(identities=full, base_clusters=base, clusters=clusters, excluded=excluded,
+                      params=params, trace=trace)
+
+
 def owner_index(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = True) -> dict:
     """``{(normalized name, bbl): owner_id}`` for every person owner-contact in the HPD data.
 
     ``owner_id`` is opaque and stable WITHIN one call (EM is stochastic → not stable across
     runs; fine for one-shot use, don't persist it). Person owners only; orgs/LLCs are
-    excluded (they pass through unresolved). Runs the full population once (~1-2 min).
+    excluded (they pass through unresolved). Runs the full population once (~1-2 min). Pass
+    ``feedback=False`` to skip the shared-corporation pass. Use :func:`resolve_entities` for the
+    clusters themselves or for the decisions behind them.
     """
-    # 1. full population of owner-contact identities (one row per (name, address), bbls agg'd)
-    full = ss.extract(conn, "TRUE")
-    full = full[full.contact_kind == "person"].drop_duplicates("unique_id").reset_index(drop=True)
+    res = resolve_entities(conn, threshold=threshold, feedback=feedback)
 
-    # 2. principled stratified training slice (stable prior) + full-population guards
-    train = _stratified_train(full)
-    degrees = ss.address_degrees(conn)   # aggregator-address masking (real full-pop degrees)
-    name_freq = ss.name_freq(conn)       # (surname, first-initial) rarity → common-name veto
-
-    # 3. resolve: train on the slice, predict over the full pop, cluster with both vetoes
-    #    (name-anchored blocking + first-name veto + common-name veto).
-    linker, preds = ss.fit_predict_full(train, full, addr_degrees=degrees)
-    clusters = ss.cluster_gated(preds, full, threshold, name_freq=name_freq)
-
-    # 3b. feedback loop: bridge same-owner offices that share a private corporate co-owner —
-    #     the cross-office consolidation name/address can't reach (Croman via Centennial
-    #     Properties, Rashad via The Andrews Organization). Guarded by corp-degree cap +
-    #     name-rarity + first-name veto; validated precision-safe against the owner-level gold
-    #     (P 1.0, 0 cross-surname) for a ~+30pt recall lift. Pass feedback=False to skip it.
-    if feedback:
-        corp_df = ss.corp_owners_for(conn)     # (bbl, corp) over all buildings
-        corp_deg = ss.corp_degrees(conn)       # corp -> distinct-landlord degree (aggregator cap)
-        clusters = ss.feedback_merge(full, clusters, corp_df, corp_deg, name_freq=name_freq)
-
-    # 4. explode each entity to its (name, bbl) pairs → owner_id
-    m = (clusters[["unique_id", "cluster_id"]]
-         .merge(full[["unique_id", "name_full", "bbls"]], on="unique_id")
+    # explode each entity to its (name, bbl) pairs → owner_id
+    m = (res.clusters[["unique_id", "cluster_id"]]
+         .merge(res.identities[["unique_id", "name_full", "bbls"]], on="unique_id")
          .explode("bbls"))
     return {(normalize_name(name), bbl): cid
             for name, bbl, cid in zip(m["name_full"], m["bbls"], m["cluster_id"])

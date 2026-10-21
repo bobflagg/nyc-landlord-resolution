@@ -89,7 +89,7 @@ WITH chosen_reg AS (                         -- most-recent registration per BBL
   ORDER BY btrim(r.bbl), r.registrationenddate DESC NULLS LAST, r.lastregistrationdate DESC NULLS LAST
 ),
 obs AS (                                     -- one row per (bbl, qualifying owner contact)
-  SELECT cr.bbl, c.type AS role,
+  SELECT cr.bbl, c.type AS role, cr.registrationid AS registration_id, c.registrationcontactid AS contact_id,
     NULLIF(upper(btrim(c.firstname)),'')            AS first_name,
     NULLIF(upper(btrim(c.lastname)),'')             AS last_name,
     NULLIF(upper(btrim(c.corporationname)),'')      AS corp_name,
@@ -118,7 +118,8 @@ rec AS (
       ',?\s*(LLC|L\.L\.C\.|INC\.?|CORP\.?|LTD\.?|L\.P\.|LLP|PLLC|P\.C\.|LP|PC)\s*$','','i')) AS name_normalized,
     biz_house, biz_street, biz_apt,
     NULLIF(regexp_replace(coalesce(biz_apt,''),'\D','','g'),'')                             AS biz_apt_num,
-    biz_city, biz_state, biz_zip, bbl, role
+    biz_city, biz_state, biz_zip, bbl, role,
+    bbl || ':' || CAST(registration_id AS VARCHAR) || ':' || CAST(contact_id AS VARCHAR) AS source_key
   FROM obs
 )
 SELECT
@@ -132,7 +133,7 @@ SELECT
   left(first_name, 1)                                    AS first_initial,
   count(DISTINCT bbl)                                     AS n_bbls,
   array_agg(DISTINCT bbl ORDER BY bbl)                   AS bbls,
-  array_remove(array_agg(DISTINCT assoc_corp), NULL)     AS assoc_corps
+  array_remove(array_agg(DISTINCT assoc_corp), NULL)     AS assoc_corps__SOURCES__
 FROM rec
 GROUP BY contact_kind, name_full, first_name, last_name, name_normalized,
          biz_house, biz_street, biz_apt, biz_apt_num, biz_city, biz_state, biz_zip
@@ -149,14 +150,20 @@ COMPARISON_COLS = ["unique_id", "contact_kind", "name_full", "first_name", "last
                    "first_initial", "biz_apt_num", "biz_zip"]
 
 
-def extract(conn, where: str = "TRUE") -> pd.DataFrame:
+def extract(conn, where: str = "TRUE", with_sources: bool = False) -> pd.DataFrame:
     """Run the extraction, returning one row per owner-contact identity.
 
     ``where`` is a SQL predicate over the ``c`` contact alias used to slice the
     population (e.g. ``"random() < 0.004"``). It is trusted internal SQL, not
     user input.
+
+    ``with_sources`` adds a ``sources`` column: the sorted distinct
+    ``"bbl:registrationid:registrationcontactid"`` strings of the HPD contacts each identity
+    aggregates, i.e. exactly the registration (and contact) the extraction used for each BBL.
     """
-    return _read(conn, EXTRACT_SQL.replace("__WHERE__", where))
+    sources = (",\n  array_agg(DISTINCT source_key ORDER BY source_key)         AS sources"
+               if with_sources else "")
+    return _read(conn, EXTRACT_SQL.replace("__WHERE__", where).replace("__SOURCES__", sources))
 
 
 # Distinct landlords per (house, normalized street) across the WHOLE owner-contact
@@ -239,14 +246,17 @@ _ADDR_COLS = ["biz_house", "biz_street", "biz_street_norm", "biz_zip", "biz_apt_
 
 
 def _mask_aggregators(df: pd.DataFrame, addr_degrees: pd.DataFrame | None,
-                      aggregator_degree: int) -> pd.DataFrame:
+                      aggregator_degree: int, trace: dict | None = None) -> pd.DataFrame:
     """Blank the address evidence of aggregator/registered-agent addresses.
 
     An address shared by many *distinct* landlords is an office building, not a
     private office; dropping its address columns leaves those records able to link
     on name only — same-name pairs still merge, different-name neighbours no longer
     do. ``addr_degrees`` (from :func:`address_degrees`) gives real full-population
-    degrees; without it, degree is computed within ``df`` (sample-only)."""
+    degrees; without it, degree is computed within ``df`` (sample-only).
+
+    If ``trace`` is a dict, ``trace["address_masked"]`` is set to the ``unique_id`` and
+    ``addr_degree`` of every record whose address evidence was blanked."""
     d = df.copy()
     if addr_degrees is not None:
         d = d.merge(addr_degrees, on=["biz_house", "biz_street_norm"], how="left")
@@ -254,7 +264,11 @@ def _mask_aggregators(df: pd.DataFrame, addr_degrees: pd.DataFrame | None,
         d = d.drop(columns=["addr_degree"])
     else:
         d["_deg"] = d.groupby(["biz_house", "biz_street_norm"])["name_normalized"].transform("nunique")
-    d.loc[d["_deg"] > aggregator_degree, _ADDR_COLS] = None
+    masked = d["_deg"] > aggregator_degree
+    if trace is not None:
+        trace["address_masked"] = (d.loc[masked, ["unique_id", "_deg"]]
+                                   .rename(columns={"_deg": "addr_degree"}).reset_index(drop=True))
+    d.loc[masked, _ADDR_COLS] = None
     return d.drop(columns=["_deg"])
 
 
@@ -340,7 +354,8 @@ def fit(df: pd.DataFrame, *, addr_degrees: pd.DataFrame | None = None,
 
 def fit_predict_full(train_df: pd.DataFrame, full_df: pd.DataFrame, *,
                      addr_degrees: pd.DataFrame | None = None,
-                     aggregator_degree: int = AGGREGATOR_DEGREE, seed: int = 42):
+                     aggregator_degree: int = AGGREGATOR_DEGREE, seed: int = 42,
+                     trace: dict | None = None):
     """Train on a dense slice, then predict over the full population.
 
     On a huge, mostly-unique population Splink's estimated "probability two random
@@ -354,6 +369,9 @@ def fit_predict_full(train_df: pd.DataFrame, full_df: pd.DataFrame, *,
     cluster/​build_portfolios/​feedback_merge consume these exactly as in the eval
     path. ``full_df`` should already be deduped on ``unique_id`` (identities), so a
     record in both the slice and the full set is not double-counted at predict.
+
+    ``trace`` (a dict) receives ``address_masked`` for the full population; see
+    :func:`_mask_aggregators`.
     """
     import os
     import tempfile
@@ -363,7 +381,7 @@ def fit_predict_full(train_df: pd.DataFrame, full_df: pd.DataFrame, *,
     dtrain = _mask_aggregators(train_df, addr_degrees, aggregator_degree)
     train_linker = _train_linker(dtrain, seed)
 
-    dfull = _mask_aggregators(full_df, addr_degrees, aggregator_degree)
+    dfull = _mask_aggregators(full_df, addr_degrees, aggregator_degree, trace=trace)
     with tempfile.TemporaryDirectory() as td:
         model_path = os.path.join(td, "model.json")
         train_linker.misc.save_model_to_json(model_path)
@@ -392,10 +410,29 @@ def _addr_key(house, street_norm) -> str:
     return h + "|" + s
 
 
+def _pair_trace(above, gamma_col, accepted_index, pre_common, keep, node_rar, akey) -> pd.DataFrame:
+    """Per-pair decisions for :func:`cluster_gated`'s trace (see there)."""
+    vetoed_common = set()
+    if keep is not None:
+        vetoed_common = set(pre_common.index[~pd.Series(keep, index=pre_common.index).values])
+    accepted = set(accepted_index)
+    out = pd.DataFrame({
+        "unique_id_l": above["unique_id_l"].to_numpy(), "unique_id_r": above["unique_id_r"].to_numpy(),
+        "match_probability": above["match_probability"].to_numpy(),
+        "gamma_first_name": above[gamma_col].to_numpy()})
+    out["outcome"] = ["accepted" if i in accepted else "rejected" for i in above.index]
+    out["reason"] = [None if i in accepted else ("common_name_veto" if i in vetoed_common else "first_name_veto")
+                     for i in above.index]
+    if node_rar is not None:
+        out["name_rarity"] = [node_rar.get(a, 0) for a in out["unique_id_l"]]
+        out["same_address"] = [akey.get(a) == akey.get(b) for a, b in zip(out["unique_id_l"], out["unique_id_r"])]
+    return out
+
+
 def cluster_gated(preds, nodes, threshold: float = 0.95, *,
                   gamma_col: str = "gamma_first_name",
                   name_freq: pd.DataFrame | None = None,
-                  name_cap: int = 15) -> pd.DataFrame:
+                  name_cap: int = 15, trace: dict | None = None) -> pd.DataFrame:
     """Cluster with two precision vetoes, then connected-components.
 
     **First-name veto** (always on). Splink's pairwise score lets a strong exact-address
@@ -417,7 +454,13 @@ def cluster_gated(preds, nodes, threshold: float = 0.95, *,
     This mirrors the loop's name-rarity gate, applied to the base linkage.
 
     ``nodes`` is the record frame (or a unique_id iterable) so every node — including
-    singletons Splink would emit — gets a ``cluster_id``. Returns the node columns
+    singletons Splink would emit — gets a ``cluster_id``.
+
+    ``trace`` (a dict) receives ``pairs``: every pair scored at or above ``threshold`` with its
+    ``match_probability``, ``gamma_first_name``, ``outcome`` (accepted or rejected) and ``reason``
+    (``first_name_veto`` or ``common_name_veto``), plus ``name_rarity`` and ``same_address`` for
+    the common-name test when ``name_freq`` is given. Pairs below the threshold are not recorded.
+    Tracing never changes the clusters. Returns the node columns
     (the :data:`COMPARISON_COLS` present) plus ``cluster_id`` — a drop-in for
     :func:`cluster`'s output for scoring / :func:`build_portfolios` / :func:`feedback_merge`.
     """
@@ -428,7 +471,10 @@ def cluster_gated(preds, nodes, threshold: float = 0.95, *,
     node_df = nodes if hasattr(nodes, "columns") else None
     ids = (node_df["unique_id"] if node_df is not None else pd.Series(list(nodes))).tolist()
 
+    above = p[p["match_probability"] >= threshold]
     edges = p[(p["match_probability"] >= threshold) & (p[gamma_col] != 0)]
+    pre_common, keep = edges, None
+    node_rar = akey = None
 
     if name_freq is not None:
         if node_df is None:
@@ -442,6 +488,9 @@ def cluster_gated(preds, nodes, threshold: float = 0.95, *,
         keep = [(node_rar.get(a, 0) <= name_cap) or (akey.get(a) == akey.get(b))
                 for a, b in zip(edges["unique_id_l"], edges["unique_id_r"])]
         edges = edges[pd.Series(keep, index=edges.index).values]
+
+    if trace is not None:
+        trace["pairs"] = _pair_trace(above, gamma_col, edges.index, pre_common, keep, node_rar, akey)
 
     parent = {u: u for u in ids}
 
@@ -487,7 +536,7 @@ def build_portfolios(df: pd.DataFrame, clusters: pd.DataFrame) -> pd.DataFrame:
               .reset_index(drop=True))
 
 
-def corp_owners_for(conn, bbls=None) -> pd.DataFrame:
+def corp_owners_for(conn, bbls=None, with_sources: bool = False) -> pd.DataFrame:
     """Corporate co-owner names on buildings — the cross-office bridge. Returns
     (bbl, corp). E.g. CENTENNIAL PROPERTIES NY spans all of Croman's offices, so his
     740 Broadway and 424 W 51 entities share it. Pass ``bbls`` to scope to a set of
@@ -496,8 +545,13 @@ def corp_owners_for(conn, bbls=None) -> pd.DataFrame:
 
     Dialect-dispatched like the other reads: the ``bbls=None`` path and DuckDB go through
     ``_read`` (btrim->trim); the Postgres ``bbls`` path keeps the ``= ANY(%(bbls)s)`` param,
-    while DuckDB inlines the (internal, numeric) bbl list as an IN clause."""
-    base = ("SELECT DISTINCT btrim(r.bbl) AS bbl, upper(btrim(c.corporationname)) AS corp "
+    while DuckDB inlines the (internal, numeric) bbl list as an IN clause.
+
+    ``with_sources`` also returns the ``registrationid`` and ``registrationcontactid`` of each
+    contact carrying the corporation (across every registration of the BBL, not just the one an
+    identity was extracted from)."""
+    src = ", r.registrationid AS registrationid, c.registrationcontactid AS registrationcontactid" if with_sources else ""
+    base = ("SELECT DISTINCT btrim(r.bbl) AS bbl, upper(btrim(c.corporationname)) AS corp" + src + " "
             "FROM hpd_contacts c JOIN hpd_registrations r ON r.registrationid = c.registrationid "
             "WHERE c.corporationname IS NOT NULL AND length(btrim(c.corporationname)) > 3")
     if bbls is None:
@@ -529,14 +583,19 @@ def _first_name_compatible(a, b) -> bool:
 
 def feedback_merge(df: pd.DataFrame, clusters: pd.DataFrame, corp_df: pd.DataFrame,
                    corp_deg: pd.DataFrame | None = None, corp_cap: int = 25,
-                   name_freq: pd.DataFrame | None = None, name_cap: int = 15) -> pd.DataFrame:
+                   name_freq: pd.DataFrame | None = None, name_cap: int = 15,
+                   trace: dict | None = None) -> pd.DataFrame:
     """One feedback-loop pass: merge pass-1 entities that are name-compatible
     (same last name + first initial) AND share a corporate co-owner across their
     buildings. This bridges the cross-office splits name+address alone can't
     (Croman's 740 Broadway <-> 424 W 51, via Centennial Properties). Three guards:
 
       * corp_cap — corps shared by more than this many distinct landlords
-        (registered agents / big managers) are excluded (aggregator-corp cap).
+        (registered agents / big managers) are excluded (aggregator-corp cap). Note that a
+        corp with NO row in ``corp_deg`` is excluded too: only corps whose degree is known
+        and at most the cap are kept. ``corp_degrees`` counts a corp only where it appears on a
+        contact row that also names a person, so corps that appear only as bare corporate-owner
+        rows (most of them) never take part in this pass.
       * name_cap — only names with at most this many distinct identities are
         bridged. A shared corp is often just a third-party MANAGER; for a rare name
         (Croman ~8) the pair is still surely one person, but for a common one
@@ -545,9 +604,24 @@ def feedback_merge(df: pd.DataFrame, clusters: pd.DataFrame, corp_df: pd.DataFra
         different people if their first names genuinely disagree (JACOB vs JOSEF
         GUTMAN). Mirrors cluster_gated's first-name veto at the entity level.
 
+    ``trace`` (a dict) receives, without changing the result (pairs are listed with the smaller
+    cluster id first):
+
+      * ``feedback`` — every same-name pair of pass-1 entities that shares a corporation, with
+        ``outcome`` (accepted or rejected), ``reason`` (``name_not_rare``, ``first_name_conflict``
+        ``degree_cap`` or ``degree_unknown``; null when accepted) and the sorted ``shared_corps``.
+        A ``degree_cap`` or ``degree_unknown`` row is a pair that shares only corporations the
+        pass removed (found by a second, counterfactual pass over every corporation):
+        ``degree_cap`` if at least one of them has a degree above the cap, ``degree_unknown`` if
+        none does because they have no degree record.
+      * ``feedback_sources`` — the contacts carrying the shared corporations on either entity's
+        buildings, when ``corp_df`` has ``registrationid`` and ``registrationcontactid``
+        (``corp_owners_for(..., with_sources=True)``). Empty otherwise.
+
     Returns the clusters frame with a re-mapped ``cluster_id``."""
     from collections import defaultdict
 
+    corp_all = corp_df
     if corp_deg is not None:
         keep = set(corp_deg.loc[corp_deg["degree"] <= corp_cap, "corp"])
         corp_df = corp_df[corp_df["corp"].isin(keep)]
@@ -555,45 +629,93 @@ def feedback_merge(df: pd.DataFrame, clusters: pd.DataFrame, corp_df: pd.DataFra
     if name_freq is not None:
         rare = set(map(tuple, name_freq.loc[name_freq["identities"] <= name_cap,
                                             ["last_name", "first_initial"]].to_numpy()))
-    corp_by_bbl = corp_df.groupby("bbl")["corp"].apply(set).to_dict()
     m = clusters[["unique_id", "cluster_id", "last_name", "first_initial", "first_name"]].merge(
         df[["unique_id", "bbls"]], on="unique_id")
 
-    ent = {}
-    for cid, g in m.groupby("cluster_id"):
-        # `lst if lst is not None` (not `lst or`) — DuckDB returns bbls as numpy arrays,
-        # whose truth value is ambiguous; Postgres returns plain lists.
-        bbls = {b for lst in g["bbls"] for b in (lst if lst is not None else [])}
-        corps = set().union(*(corp_by_bbl.get(b, set()) for b in bbls)) if bbls else set()
-        last = g["last_name"].mode()
-        init = g["first_initial"].mode()
-        first = g["first_name"].mode()
-        ent[cid] = {"corps": corps,
-                    "last": last.iloc[0] if len(last) else None,
-                    "init": init.iloc[0] if len(init) else None,
-                    "first": first.iloc[0] if len(first) else None}
+    def entities(frame):
+        corp_by_bbl = frame.groupby("bbl")["corp"].apply(set).to_dict()
+        ent = {}
+        for cid, g in m.groupby("cluster_id"):
+            # `lst if lst is not None` (not `lst or`) — DuckDB returns bbls as numpy arrays,
+            # whose truth value is ambiguous; Postgres returns plain lists.
+            bbls = {b for lst in g["bbls"] for b in (lst if lst is not None else [])}
+            corps = set().union(*(corp_by_bbl.get(b, set()) for b in bbls)) if bbls else set()
+            last = g["last_name"].mode()
+            init = g["first_initial"].mode()
+            first = g["first_name"].mode()
+            ent[cid] = {"corps": corps, "bbls": bbls,
+                        "last": last.iloc[0] if len(last) else None,
+                        "init": init.iloc[0] if len(init) else None,
+                        "first": first.iloc[0] if len(first) else None}
+        return ent
 
+    def blocks(ent):
+        # Block by (last name, first initial); only same-name entities can merge.
+        groups = defaultdict(list)
+        for cid, e in ent.items():
+            if e["last"] and e["corps"]:
+                groups[(e["last"], e["init"])].append(cid)
+        return groups
+
+    ent = entities(corp_df)
     parent = {cid: cid for cid in ent}
     def find(x):
         while parent[x] != x:
             parent[x] = parent[parent[x]]; x = parent[x]
         return x
 
-    # Block by (last name, first initial); only same-name entities can merge.
-    groups = defaultdict(list)
-    for cid, e in ent.items():
-        if e["last"] and e["corps"]:
-            groups[(e["last"], e["init"])].append(cid)
-    for key, ids in groups.items():
-        if rare is not None and key not in rare:
+    log = []   # (cluster_l, cluster_r, outcome, reason, shared corps) — trace only
+    for key, ids in blocks(ent).items():
+        common = rare is not None and key not in rare
+        if common and trace is None:
             continue                         # common name — never corp-bridge
         for i in range(len(ids)):
             for j in range(i + 1, len(ids)):
-                if (ent[ids[i]]["corps"] & ent[ids[j]]["corps"]) and \
-                        _first_name_compatible(ent[ids[i]]["first"], ent[ids[j]]["first"]):
+                shared = ent[ids[i]]["corps"] & ent[ids[j]]["corps"]
+                if not shared:
+                    continue
+                if common:
+                    log.append((ids[i], ids[j], "rejected", "name_not_rare", shared))
+                elif _first_name_compatible(ent[ids[i]]["first"], ent[ids[j]]["first"]):
                     parent[find(ids[i])] = find(ids[j])
+                    log.append((ids[i], ids[j], "accepted", None, shared))
+                else:
+                    log.append((ids[i], ids[j], "rejected", "first_name_conflict", shared))
+
+    if trace is not None:
+        if corp_deg is not None:
+            degree_of = dict(zip(corp_deg["corp"], corp_deg["degree"]))
+            ent_all = entities(corp_all)
+            for key, ids in blocks(ent_all).items():
+                for i in range(len(ids)):
+                    for j in range(i + 1, len(ids)):
+                        a, b = ids[i], ids[j]
+                        shared = ent_all[a]["corps"] & ent_all[b]["corps"]
+                        if shared and not (ent[a]["corps"] & ent[b]["corps"]):
+                            over = any(degree_of.get(c, 0) > corp_cap for c in shared)
+                            log.append((a, b, "rejected", "degree_cap" if over else "degree_unknown", shared))
+        trace["feedback"] = pd.DataFrame(
+            [(min(a, b), max(a, b), o, r, sorted(c)) for a, b, o, r, c in log],
+            columns=["base_cluster_l", "base_cluster_r", "outcome", "reason", "shared_corps"])
+        trace["feedback_sources"] = _feedback_sources(log, ent, corp_all)
 
     remap = {cid: find(cid) for cid in ent}
     out = clusters.copy()
     out["cluster_id"] = out["cluster_id"].map(lambda c: remap.get(c, c))
     return out
+
+
+def _feedback_sources(log, ent, corp_all) -> pd.DataFrame:
+    """The contact rows carrying each logged pair's shared corporations on either entity's BBLs."""
+    cols = ["base_cluster_l", "base_cluster_r", "corp", "bbl", "registrationid", "registrationcontactid"]
+    if not {"registrationid", "registrationcontactid"} <= set(corp_all.columns):
+        return pd.DataFrame(columns=cols)
+    by_corp = {c: g for c, g in corp_all.groupby("corp")}
+    rows = []
+    for a, b, _, _, shared in log:
+        bbls = ent[a]["bbls"] | ent[b]["bbls"]
+        for corp in sorted(shared):
+            g = by_corp[corp]
+            for r in g[g["bbl"].isin(bbls)].itertuples():
+                rows.append((min(a, b), max(a, b), corp, r.bbl, r.registrationid, r.registrationcontactid))
+    return pd.DataFrame(rows, columns=cols)

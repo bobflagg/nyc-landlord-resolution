@@ -6,10 +6,11 @@ extracted to run on the HPD tables alone (no knowledge graph, no geocoder).
 
 Public API:
     owner_index(conn)   -> {(normalized name, bbl): owner_id}   # resolve owners
+    resolve_entities(conn) -> Resolution   # the clusters themselves, optionally with the decisions behind them
     normalize_name(s)   -> canonical name form for the index key
     splink_source       # the resolution model (extract / fit_predict_full / cluster_gated)
 """
 from . import splink_source
-from .resolve import normalize_name, owner_index
+from .resolve import Resolution, normalize_name, owner_index, resolve_entities
 
-__all__ = ["owner_index", "normalize_name", "splink_source"]
+__all__ = ["owner_index", "resolve_entities", "Resolution", "normalize_name", "splink_source"]

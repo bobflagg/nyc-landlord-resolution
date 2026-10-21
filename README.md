@@ -136,6 +136,30 @@ resolution, nothing else. What you *do* with it (count buildings per owner, grou
 into portfolios, …) is up to you. Normalize your own names with `nlr.normalize_name` before
 looking up `(name, bbl)`.
 
+### The clusters, and the decisions behind them
+
+`owner_index` is a wrapper over `resolve_entities`, which returns the whole result:
+
+```python
+from nlr import resolve_entities
+
+with pg_conn() as conn:
+    res = resolve_entities(conn, capture=True)
+res.clusters        # final clusters (after the shared-corporation pass)
+res.base_clusters   # clusters before that pass
+res.identities      # one row per identity; with capture=True, a `sources` column listing the
+                    # HPD contacts behind it as "bbl:registrationid:registrationcontactid"
+res.trace           # with capture=True: every pair scored at or above the threshold (accepted, or
+                    # blocked by the first-name or common-name veto), every identity whose address
+                    # evidence was masked, and every shared-corporation pair (accepted, or rejected
+                    # by a guard) with the contacts that carry the corporation
+```
+
+`capture=True` never changes the clusters. `exclude_names` takes upper-case `"FIRST LAST"` keys to
+drop before training. Note that the shared-corporation pass only uses corporations whose degree is
+known and at most 25; corporations that appear only as bare corporate-owner rows have no degree
+record and are left out, which the trace reports as `degree_unknown`.
+
 ## Evaluate
 
 ```bash
