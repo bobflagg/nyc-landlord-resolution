@@ -74,7 +74,8 @@ def _exclusion_key(df: pd.DataFrame) -> pd.Series:
 
 
 def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = True,
-                     seed: int = 42, exclude_names=None, capture: bool = False) -> Resolution:
+                     seed: int = 42, exclude_names=None, capture: bool = False,
+                     mask_hubs: bool = True, aggregator_degree: int = ss.AGGREGATOR_DEGREE) -> Resolution:
     """Resolve HPD person owner-contacts into precision-first entities, keeping the whole result.
 
     This is the one resolution pipeline: :func:`owner_index` is a thin wrapper over it. Steps:
@@ -86,11 +87,17 @@ def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bo
     list of mortgage-servicer officers). Matching identities are removed before training and
     before the feedback pass, so the exclusion is not undone by either.
 
+    ``mask_hubs`` (default True) blanks the address evidence of hub addresses, those shared by
+    more than ``aggregator_degree`` distinct landlords (default 25, an int >= 1; ignored when
+    ``mask_hubs=False``). Precision was validated only at the default of 25: disabling masking
+    or raising the cutoff can increase false merges at shared office addresses.
+
     ``capture=True`` records the decisions behind the clusters without changing them. Then
     ``Resolution.identities`` gains ``sources`` (the HPD contacts behind each identity, as
     ``"bbl:registrationid:registrationcontactid"``) and ``Resolution.trace`` holds:
 
-      * ``address_masked`` — identities whose address evidence was blanked (aggregator addresses);
+      * ``address_masked`` — identities whose address evidence was blanked (hub addresses; empty
+        when ``mask_hubs=False``);
       * ``pairs`` — every pair scored at or above ``threshold``, accepted or rejected by a veto;
       * ``feedback`` — every same-name pair of base clusters sharing a corporation, accepted or
         rejected by a guard;
@@ -98,6 +105,9 @@ def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bo
 
     See :func:`nlr.splink_source.cluster_gated` and :func:`nlr.splink_source.feedback_merge` for
     the exact columns. ``Resolution.params`` records the settings used."""
+    if mask_hubs and (isinstance(aggregator_degree, bool) or not isinstance(aggregator_degree, int)
+                      or aggregator_degree < 1):
+        raise ValueError(f"aggregator_degree must be an int >= 1, got {aggregator_degree!r}")
     full = ss.extract(conn, "TRUE", with_sources=capture)
     full = full[full.contact_kind == "person"].drop_duplicates("unique_id").reset_index(drop=True)
 
@@ -108,11 +118,12 @@ def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bo
         full = full[~hit].reset_index(drop=True)
 
     train = _stratified_train(full)
-    degrees = ss.address_degrees(conn)   # aggregator-address masking (real full-pop degrees)
+    degrees = ss.address_degrees(conn) if mask_hubs else None   # hub-address masking (real full-pop degrees)
     name_freq = ss.name_freq(conn)       # (surname, first-initial) rarity → common-name veto
     trace = {} if capture else None
 
-    linker, preds = ss.fit_predict_full(train, full, addr_degrees=degrees, seed=seed, trace=trace)
+    linker, preds = ss.fit_predict_full(train, full, addr_degrees=degrees, aggregator_degree=aggregator_degree,
+                                     mask_hubs=mask_hubs, seed=seed, trace=trace)
     base = ss.cluster_gated(preds, full, threshold, name_freq=name_freq, trace=trace)
 
     clusters = base
@@ -127,7 +138,8 @@ def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bo
 
     feedback_params = inspect.signature(ss.feedback_merge).parameters
     params = {"threshold": threshold, "feedback": feedback, "seed": seed,
-              "aggregator_degree": ss.AGGREGATOR_DEGREE, "first_name_sim": ss.FIRST_NAME_SIM,
+              "mask_hubs": mask_hubs, "aggregator_degree": aggregator_degree,
+              "first_name_sim": ss.FIRST_NAME_SIM,
               "corp_cap": feedback_params["corp_cap"].default,
               "name_cap": feedback_params["name_cap"].default,
               "excluded": len(excluded)}
@@ -135,16 +147,19 @@ def resolve_entities(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bo
                       params=params, trace=trace)
 
 
-def owner_index(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = True) -> dict:
+def owner_index(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = True,
+                mask_hubs: bool = True, aggregator_degree: int = ss.AGGREGATOR_DEGREE) -> dict:
     """``{(normalized name, bbl): owner_id}`` for every person owner-contact in the HPD data.
 
     ``owner_id`` is opaque and stable WITHIN one call (EM is stochastic → not stable across
     runs; fine for one-shot use, don't persist it). Person owners only; orgs/LLCs are
     excluded (they pass through unresolved). Runs the full population once (~1-2 min). Pass
     ``feedback=False`` to skip the shared-corporation pass. Use :func:`resolve_entities` for the
-    clusters themselves or for the decisions behind them.
+    clusters themselves or for the decisions behind them. ``mask_hubs`` / ``aggregator_degree``
+    configure hub-address masking (default on, cutoff 25); precision was validated only there.
     """
-    res = resolve_entities(conn, threshold=threshold, feedback=feedback)
+    res = resolve_entities(conn, threshold=threshold, feedback=feedback,
+                           mask_hubs=mask_hubs, aggregator_degree=aggregator_degree)
 
     # explode each entity to its (name, bbl) pairs → owner_id
     m = (res.clusters[["unique_id", "cluster_id"]]

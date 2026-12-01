@@ -246,7 +246,8 @@ _ADDR_COLS = ["biz_house", "biz_street", "biz_street_norm", "biz_zip", "biz_apt_
 
 
 def _mask_aggregators(df: pd.DataFrame, addr_degrees: pd.DataFrame | None,
-                      aggregator_degree: int, trace: dict | None = None) -> pd.DataFrame:
+                      aggregator_degree: int, trace: dict | None = None,
+                      mask_hubs: bool = True) -> pd.DataFrame:
     """Blank the address evidence of aggregator/registered-agent addresses.
 
     An address shared by many *distinct* landlords is an office building, not a
@@ -255,8 +256,24 @@ def _mask_aggregators(df: pd.DataFrame, addr_degrees: pd.DataFrame | None,
     do. ``addr_degrees`` (from :func:`address_degrees`) gives real full-population
     degrees; without it, degree is computed within ``df`` (sample-only).
 
+    An address is masked when its degree is strictly above ``aggregator_degree``, which
+    must be an int >= 1 (``ValueError`` otherwise). With ``mask_hubs=False`` nothing is
+    masked and ``aggregator_degree`` is ignored (not validated).
+
+    Precision was validated only at the default cutoff of 25 (``AGGREGATOR_DEGREE``).
+    Disabling masking or raising the cutoff can increase false merges at shared
+    office-building addresses.
+
     If ``trace`` is a dict, ``trace["address_masked"]`` is set to the ``unique_id`` and
-    ``addr_degree`` of every record whose address evidence was blanked."""
+    ``addr_degree`` of every record whose address evidence was blanked (an empty frame
+    with those columns when ``mask_hubs=False``)."""
+    if not mask_hubs:
+        if trace is not None:
+            trace["address_masked"] = pd.DataFrame({"unique_id": pd.Series(dtype=object),
+                                                    "addr_degree": pd.Series(dtype=float)})
+        return df.copy()
+    if isinstance(aggregator_degree, bool) or not isinstance(aggregator_degree, int) or aggregator_degree < 1:
+        raise ValueError(f"aggregator_degree must be an int >= 1, got {aggregator_degree!r}")
     d = df.copy()
     if addr_degrees is not None:
         d = d.merge(addr_degrees, on=["biz_house", "biz_street_norm"], how="left")
@@ -338,15 +355,17 @@ def _train_linker(d: pd.DataFrame, seed: int):
 
 
 def fit(df: pd.DataFrame, *, addr_degrees: pd.DataFrame | None = None,
-        aggregator_degree: int = AGGREGATOR_DEGREE, seed: int = 42):
+        aggregator_degree: int = AGGREGATOR_DEGREE, mask_hubs: bool = True, seed: int = 42):
     """Build + train the Splink model and return ``(linker, predictions)``.
 
     Predictions are made at a permissive threshold, so the caller can cluster at
     any higher threshold (e.g. to sweep against a gold set) without re-predicting.
     Pass ``addr_degrees`` (from :func:`address_degrees`) to mask on real full-
     population degrees; otherwise degree is computed within ``df`` (sample-only).
+    ``mask_hubs=False`` skips hub-address masking; precision was validated only with
+    masking on at the default cutoff of 25.
     """
-    d = _mask_aggregators(df, addr_degrees, aggregator_degree)
+    d = _mask_aggregators(df, addr_degrees, aggregator_degree, mask_hubs=mask_hubs)
     linker = _train_linker(d, seed)
     preds = linker.inference.predict(threshold_match_probability=0.5)
     return linker, preds
@@ -354,8 +373,8 @@ def fit(df: pd.DataFrame, *, addr_degrees: pd.DataFrame | None = None,
 
 def fit_predict_full(train_df: pd.DataFrame, full_df: pd.DataFrame, *,
                      addr_degrees: pd.DataFrame | None = None,
-                     aggregator_degree: int = AGGREGATOR_DEGREE, seed: int = 42,
-                     trace: dict | None = None):
+                     aggregator_degree: int = AGGREGATOR_DEGREE, mask_hubs: bool = True,
+                     seed: int = 42, trace: dict | None = None):
     """Train on a dense slice, then predict over the full population.
 
     On a huge, mostly-unique population Splink's estimated "probability two random
@@ -371,17 +390,18 @@ def fit_predict_full(train_df: pd.DataFrame, full_df: pd.DataFrame, *,
     record in both the slice and the full set is not double-counted at predict.
 
     ``trace`` (a dict) receives ``address_masked`` for the full population; see
-    :func:`_mask_aggregators`.
+    :func:`_mask_aggregators`. ``mask_hubs`` and ``aggregator_degree`` apply to both the
+    slice and the full population; precision was validated only at masking on, cutoff 25.
     """
     import os
     import tempfile
 
     from splink import DuckDBAPI, Linker
 
-    dtrain = _mask_aggregators(train_df, addr_degrees, aggregator_degree)
+    dtrain = _mask_aggregators(train_df, addr_degrees, aggregator_degree, mask_hubs=mask_hubs)
     train_linker = _train_linker(dtrain, seed)
 
-    dfull = _mask_aggregators(full_df, addr_degrees, aggregator_degree, trace=trace)
+    dfull = _mask_aggregators(full_df, addr_degrees, aggregator_degree, trace=trace, mask_hubs=mask_hubs)
     with tempfile.TemporaryDirectory() as td:
         model_path = os.path.join(td, "model.json")
         train_linker.misc.save_model_to_json(model_path)
