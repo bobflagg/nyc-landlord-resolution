@@ -65,7 +65,9 @@ The engine is tuned to **avoid merging two different owners**, even at the cost 
 - **Common-name veto** — a common name at different addresses is not merged on name alone
   (two unrelated JIN CHENs).
 - **Aggregator-address masking** — a registered-agent office shared by many landlords is
-  down-weighted, so office-mates aren't fused.
+  down-weighted, so office-mates aren't fused. The cutoff (addresses shared by more than 25
+  distinct landlords) is configurable via `aggregator_degree`, and masking can be turned off with
+  `mask_hubs=False`. Precision was validated only at the default of 25.
 - **Shared-company pass, with guards** — only rare names, compatible first names, and a cap on
   how many contacts are listed under the shared company. A company can be an owner or a managing
   agent, and the pass does not distinguish them.

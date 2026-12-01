@@ -30,7 +30,7 @@ Data flow: `db.py` connection -> `splink_source.extract` -> train on a stratifie
 - **Train on a slice, predict on everything.** The stratified slice (`_stratified_train`) avoids Splink's low-lambda trap, where a huge, mostly unique population makes the model under-merge. The model is saved to JSON and loaded onto a linker over the full population. Term-frequency adjustments recompute over the full set.
 - **Blocking is a single rule: `last_name` + `first_initial`.** Don't re-add an address-only blocking rule. It fused 2,044 clusters of different people (the history is in the `_settings` comment).
 - **Precision gates**, applied in order:
-  1. `_mask_aggregators` blanks the address columns where the address degree is above 25.
+  1. `_mask_aggregators` blanks the address columns where the address degree is above the cutoff (`aggregator_degree`, default 25; `mask_hubs=False` disables it). Precision was validated only at the default.
   2. `cluster_gated` applies the first-name veto (`gamma_first_name == 0`) and the common-name veto (more than 15 identities for the surname and initial, with differing addresses).
   3. `feedback_merge` merges clusters that share a corporation. It requires a corp degree of at most 25 (a corp with no degree record is excluded), a rare name, and a first-name similarity of at least 0.7.
 - **`capture=True`** records every accepted or rejected decision into `Resolution.trace` without changing the clusters. When `feedback=False`, the `feedback` and `feedback_sources` trace keys are never set.
