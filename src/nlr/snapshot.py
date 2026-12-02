@@ -28,7 +28,8 @@ from pathlib import Path
 
 # The minimal columns the extraction SQL touches (see nlr.splink_source). This is the
 # contract for any backend that wants to serve hpd_contacts / hpd_registrations.
-CONTACT_COLS = ["registrationid", "type", "firstname", "lastname", "corporationname",
+CONTACT_COLS = ["registrationid", "registrationcontactid", "type",
+                "firstname", "lastname", "corporationname",
                 "businesshousenumber", "businessstreetname", "businessapartment",
                 "businesscity", "businessstate", "businesszip"]
 REG_COLS = ["registrationid", "bbl", "registrationenddate", "lastregistrationdate"]

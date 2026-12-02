@@ -19,7 +19,7 @@ uv run python -m nlr.snapshot data        # Postgres -> data/*.parquet (run once
 NLR_SNAPSHOT=data uv run python -m nlr.eval.run_eval   # same eval, offline on DuckDB
 ```
 
-Requires Python >= 3.13. A full-population run takes ~1-2 min. There is no linter config.
+Requires Python >= 3.10. A full-population run takes ~1-2 min. There is no linter config.
 
 ## Architecture
 
