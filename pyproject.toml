@@ -1,6 +1,6 @@
 [project]
 name = "nyc-landlord-resolution"
-version = "0.2.0"
+version = "0.3.0"
 description = "Precision-first probabilistic resolution of NYC landlord/owner identities from public HPD records."
 readme = "README.md"
 requires-python = ">=3.10"
