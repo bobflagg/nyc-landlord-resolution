@@ -1,20 +1,20 @@
 [project]
 name = "nyc-landlord-resolution"
-version = "0.2.0"
+version = "0.3.0"
 description = "Precision-first probabilistic resolution of NYC landlord/owner identities from public HPD records."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "Robert Flagg" }]
 keywords = ["record-linkage", "entity-resolution", "splink", "nyc", "housing", "hpd"]
 dependencies = [
-    "splink>=4.0.16",
+    "splink>=4.0.16,<5",
     "psycopg2-binary>=2.9.12",
     "pandas>=2.0",
     "duckdb>=1.0",          # explicit: the DuckDB-native CSV path is the next milestone
-    "python-dotenv>=1.0",
+    "python-dotenv>=0.9.1",
     "vl-convert-python>=1.9.0.post1",
-    "pyarrow>=26.0.1",
+    "pyarrow>=16",
 ]
 
 [build-system]
