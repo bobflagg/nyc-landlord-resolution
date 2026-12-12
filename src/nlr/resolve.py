@@ -160,11 +160,25 @@ def owner_index(conn, *, threshold: float = DEFAULT_THRESHOLD, feedback: bool = 
     """
     res = resolve_entities(conn, threshold=threshold, feedback=feedback,
                            mask_hubs=mask_hubs, aggregator_degree=aggregator_degree)
+    return _index(res.clusters, res.identities)
 
+
+def _index(clusters: pd.DataFrame, identities: pd.DataFrame) -> dict:
     # explode each entity to its (name, bbl) pairs → owner_id
-    m = (res.clusters[["unique_id", "cluster_id"]]
-         .merge(res.identities[["unique_id", "name_full", "bbls"]], on="unique_id")
+    m = (clusters[["unique_id", "cluster_id"]]
+         .merge(identities[["unique_id", "name_full", "bbls"]], on="unique_id")
          .explode("bbls"))
     return {(normalize_name(name), bbl): cid
             for name, bbl, cid in zip(m["name_full"], m["bbls"], m["cluster_id"])
             if isinstance(bbl, str)}
+
+
+def owner_maps(res: Resolution) -> tuple:
+    """``(base, final)`` lookups, each ``{(normalized name, bbl): owner_id}``, from one run.
+
+    ``base`` is the clusters before the shared-corporation pass and ``final`` the clusters after
+    it, so two keys with the same ``final`` id but different ``base`` ids were linked only by a
+    shared corporation. Ids are opaque and comparable only within one :class:`Resolution`; the
+    two maps share an id space (a final id is a base id), so don't compare ids across runs.
+    Without ``feedback`` the two maps are equal."""
+    return _index(res.base_clusters, res.identities), _index(res.clusters, res.identities)
